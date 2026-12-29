@@ -1,0 +1,57 @@
+name: Lenovo 10w kernel test build
+
+on:
+  push:
+    branches: [10w-test-build]
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    if: github.repository == 'sanderjo/omarchy-pkgs'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [live37, pr]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Use the 7.3.8-37 recipe
+        if: matrix.variant == 'live37'
+        run: git apply ci-10w/to-7.3.8-37.diff && git diff --stat | tail -3
+      - name: Build
+        env:
+          CONTAINER_ENGINE: docker
+          OMARCHY_FORCE_BUILD: "true"
+        run: |
+          set -euo pipefail
+          nproc; free -g; df -h /
+          image="ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch aarch64 --mirror edge)"
+          if docker pull --quiet "$image"; then
+            docker tag "$image" omarchy-pkg-builder:latest-aarch64-edge
+            export OMARCHY_SKIP_BUILDER_IMAGE=1
+          fi
+          if code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' https://ccache.prod.omarchy.org/) && [[ $code =~ ^[234] ]]; then
+            export OMARCHY_CCACHE_REMOTE_STORAGE="https://ccache.prod.omarchy.org/arch/aarch64/linux-omarchy-aarch64|@layout=subdirs|read-only|data-timeout=2s|request-timeout=5s"
+          fi
+          bin/build --mirror edge --arch aarch64 --package linux-omarchy-aarch64
+      - name: Collect
+        run: |
+          set -euo pipefail
+          df -h /
+          mkdir -p out/boot
+          find build-output -name '*.pkg.tar.zst' -exec ls -l {} +
+          pkg=$(find build-output -name 'linux-omarchy-7*.pkg.tar.zst' | head -1)
+          tar --zstd -xf "$pkg" -C out/boot --strip-components=4 --wildcards 'usr/lib/modules/*/vmlinuz*'
+          cp "$pkg" out/
+          (cd out && find . -type f -exec sha256sum {} + | tee SHA256SUMS)
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: kernel-${{ matrix.variant }}
+          path: out/
+          retention-days: 7

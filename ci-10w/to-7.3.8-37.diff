@@ -1,0 +1,790 @@
+diff --git a/pkgbuilds/linux-omarchy-aarch64/3138-platform-arm64-samsung-galaxybook-ec-Refresh-battery-on-read.patch b/pkgbuilds/linux-omarchy-aarch64/3138-platform-arm64-samsung-galaxybook-ec-Refresh-battery-on-read.patch
+deleted file mode 100644
+index 59fa7479..00000000
+--- a/pkgbuilds/linux-omarchy-aarch64/3138-platform-arm64-samsung-galaxybook-ec-Refresh-battery-on-read.patch
++++ /dev/null
+@@ -1,179 +0,0 @@
+-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+-From: David Heinemeier Hansson <david@hey.com>
+-Date: Mon, 28 Dec 2026 16:55:00 -0800
+-Subject: [PATCH] platform: arm64: samsung-galaxybook-ec: Refresh battery
+- readings on read
+-
+-galaxybook_battery_get_property() and galaxybook_ac_get_property() only
+-returned the snapshot cached at probe or on an EC interrupt. On the
+-Samsung Galaxy Book4 Edge 14 (NP940XMA-KB1US), the EC does not raise
+-periodic interrupts while charging or discharging, leaving capacity,
+-charge_now, voltage_now, and current_now frozen at their boot values
+-indefinitely even while charging at 65 W USB-PD.
+-
+-Refresh the cached EC readings with a 2-second TTL when reading dynamic
+-battery or AC properties, back off for the same TTL if an EC read fails
+-so multi-property uevent reads do not stack timeouts under ec->lock,
+-record pending notifications so an expired-cache read racing ahead of an
+-EC IRQ never drops power_supply_changed(), invalidate the cache after
+-updating the EC input budget, and force a refresh on system resume.
+----
+-diff --git a/drivers/platform/arm64/samsung-galaxybook-ec.c b/drivers/platform/arm64/samsung-galaxybook-ec.c
+-index e36f53c..6a95e97 100644
+---- a/drivers/platform/arm64/samsung-galaxybook-ec.c
+-+++ b/drivers/platform/arm64/samsung-galaxybook-ec.c
+-@@ -14,6 +14,7 @@
+- #include <linux/errno.h>
+- #include <linux/i2c.h>
+- #include <linux/interrupt.h>
+-+#include <linux/jiffies.h>
+- #include <linux/leds.h>
+- #include <linux/math.h>
+- #include <linux/module.h>
+-@@ -43,6 +44,8 @@
+- #define GALAXYBOOK_EC_BAT_CHARGING	BIT(1)
+- #define GALAXYBOOK_EC_BAT_FULL		BIT(3)
+- 
+-+#define GALAXYBOOK_BATTERY_CACHE_TTL	(2 * HZ)
+-+
+- struct galaxybook_battery_data {
+- 	int status;
+- 	int present;
+-@@ -67,6 +70,8 @@ struct samsung_galaxybook_ec {
+- 	/* Serializes mailbox transactions and cached supply/profile state. */
+- 	struct mutex lock;
+- 	struct galaxybook_battery_data data;
+-+	unsigned long last_refresh;
+-+	bool notify_pending;
+- };
+- 
+- static int galaxybook_ec_read_mailbox(struct i2c_client *client, u16 address,
+-@@ -387,6 +392,30 @@ static int galaxybook_battery_refresh(struct samsung_galaxybook_ec *ec,
+- 	return 0;
+- }
+- 
+-+static void galaxybook_battery_update_locked(struct samsung_galaxybook_ec *ec,
+-+					     bool force)
+-+{
+-+	struct galaxybook_battery_data data = {};
+-+	int ret;
+-+
+-+	if (!force &&
+-+	    time_before(jiffies, ec->last_refresh + GALAXYBOOK_BATTERY_CACHE_TTL))
+-+		return;
+-+
+-+	ret = galaxybook_battery_refresh(ec, &data);
+-+	ec->last_refresh = jiffies;
+-+	if (ret) {
+-+		dev_warn_ratelimited(&ec->client->dev,
+-+				     "EC battery refresh failed: %d\n", ret);
+-+		return;
+-+	}
+-+
+-+	if (memcmp(&ec->data, &data, sizeof(data))) {
+-+		ec->data = data;
+-+		ec->notify_pending = true;
+-+	}
+-+}
+-+
+- static enum power_supply_property galaxybook_battery_properties[] = {
+- 	POWER_SUPPLY_PROP_STATUS,
+- 	POWER_SUPPLY_PROP_PRESENT,
+-@@ -412,6 +441,21 @@ static int galaxybook_battery_get_property(struct power_supply *psy,
+- 
+- 	guard(mutex)(&ec->lock);
+- 
+-+	switch (prop) {
+-+	case POWER_SUPPLY_PROP_STATUS:
+-+	case POWER_SUPPLY_PROP_PRESENT:
+-+	case POWER_SUPPLY_PROP_CAPACITY:
+-+	case POWER_SUPPLY_PROP_CHARGE_NOW:
+-+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+-+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+-+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+-+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+-+		galaxybook_battery_update_locked(ec, false);
+-+		break;
+-+	default:
+-+		break;
+-+	}
+-+
+- 	switch (prop) {
+- 	case POWER_SUPPLY_PROP_STATUS:
+- 		value = data->status;
+-@@ -473,6 +517,7 @@ static int galaxybook_ac_get_property(struct power_supply *psy,
+- 	guard(mutex)(&ec->lock);
+- 	switch (prop) {
+- 	case POWER_SUPPLY_PROP_ONLINE:
+-+		galaxybook_battery_update_locked(ec, false);
+- 		val->intval = ec->data.ac_online;
+- 		return 0;
+- 	case POWER_SUPPLY_PROP_MODEL_NAME:
+-@@ -521,6 +566,7 @@ static void galaxybook_external_power_changed(struct power_supply *psy)
+- 	if (ret)
+- 		dev_warn_ratelimited(&ec->client->dev,
+- 				     "failed to update EC input budget: %d\n", ret);
+-+	ec->last_refresh = jiffies - GALAXYBOOK_BATTERY_CACHE_TTL;
+- }
+- 
+- static const struct power_supply_desc galaxybook_battery_desc = {
+-@@ -649,25 +695,18 @@ static bool galaxybook_ec_handle_event(struct samsung_galaxybook_ec *ec)
+- static irqreturn_t galaxybook_ec_irq_thread(int irq, void *ptr)
+- {
+- 	struct samsung_galaxybook_ec *ec = ptr;
+--	struct galaxybook_battery_data data = {};
+--	bool changed = false;
+--	int ret;
+-+	bool changed;
+- 
+- 	if (galaxybook_ec_handle_event(ec))
+- 		return IRQ_HANDLED;
+- 
+- 	scoped_guard(mutex, &ec->lock) {
+--		ret = galaxybook_battery_refresh(ec, &data);
+--		if (ret) {
+--			dev_warn_ratelimited(&ec->client->dev,
+--					     "EC read failed: %d\n", ret);
+--		} else {
+--			changed = memcmp(&ec->data, &data, sizeof(data));
+--			ec->data = data;
+--		}
+-+		galaxybook_battery_update_locked(ec, true);
+-+		changed = ec->notify_pending;
+-+		ec->notify_pending = false;
+- 	}
+- 
+--	if (!ret && changed) {
+-+	if (changed) {
+- 		power_supply_changed(ec->battery);
+- 		power_supply_changed(ec->ac);
+- 	}
+-@@ -701,6 +740,7 @@ static int samsung_galaxybook_ec_probe(struct i2c_client *client)
+- 	ret = galaxybook_battery_refresh(ec, &ec->data);
+- 	if (ret)
+- 		return dev_err_probe(&client->dev, ret, "failed to read EC battery\n");
+-+	ec->last_refresh = jiffies;
+- 
+- 	cfg.drv_data = ec;
+- 	cfg.fwnode = dev_fwnode(&client->dev);
+-@@ -787,8 +827,20 @@ static int samsung_galaxybook_ec_probe(struct i2c_client *client)
+- static int galaxybook_ec_resume(struct device *dev)
+- {
+- 	struct samsung_galaxybook_ec *ec = dev_get_drvdata(dev);
+-+	bool changed;
+- 
+- 	galaxybook_external_power_changed(ec->ac);
+-+
+-+	scoped_guard(mutex, &ec->lock) {
+-+		galaxybook_battery_update_locked(ec, true);
+-+		changed = ec->notify_pending;
+-+		ec->notify_pending = false;
+-+	}
+-+
+-+	if (changed) {
+-+		power_supply_changed(ec->battery);
+-+		power_supply_changed(ec->ac);
+-+	}
+- 	return 0;
+- }
+- 
+diff --git a/pkgbuilds/linux-omarchy-aarch64/3139-soc-qcom-adsp-pwr-lmts-Skip-on-Samsung-Galaxy-Book4-Edge.patch b/pkgbuilds/linux-omarchy-aarch64/3139-soc-qcom-adsp-pwr-lmts-Skip-on-Samsung-Galaxy-Book4-Edge.patch
+deleted file mode 100644
+index 208d4a1d..00000000
+--- a/pkgbuilds/linux-omarchy-aarch64/3139-soc-qcom-adsp-pwr-lmts-Skip-on-Samsung-Galaxy-Book4-Edge.patch
++++ /dev/null
+@@ -1,64 +0,0 @@
+-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+-From: David Heinemeier Hansson <david@hey.com>
+-Date: Mon, 28 Dec 2026 19:50:00 -0800
+-Subject: [PATCH] soc: qcom: adsp-pwr-lmts: Skip registering driver on Samsung
+- Galaxy Book4 Edge
+-
+-On the Samsung Galaxy Book4 Edge (NP940XMA-KB1US, qcadsp8380.mbn),
+-sending PWR_LMTS_MODERN_STANDBY_STATE = 0 during dpm_resume() triggers a
+-fatal ADSP crash (EX:kernel:0x1:ipcc_irq121:0xf7) ~73 ms later and
+-resets the SoC.
+-
+-Skip calling register_rpmsg_driver() in module_init on boards compatible
+-with "samsung,galaxy-book4-edge" (returning 0 so modprobe succeeds
+-without touching the GLINK channel). Returning -ENODEV from probe()
+-instead destroys the default endpoint and causes the ADSP to re-advertise
+-APPS_ADSP_PWR_LMTS_GLINK_PORT in an infinite udev/rpmsg probe loop.
+-
+-Signed-off-by: David Heinemeier Hansson <david@hey.com>
+----
+-diff --git a/drivers/soc/qcom/qcom_adsp_pwr_lmts.c b/drivers/soc/qcom/qcom_adsp_pwr_lmts.c
+-index 5564e74..dda161d 100644
+---- a/drivers/soc/qcom/qcom_adsp_pwr_lmts.c
+-+++ b/drivers/soc/qcom/qcom_adsp_pwr_lmts.c
+-@@ -12,6 +12,7 @@
+-  * rpmsg device. The glink edge is its parent, so it is still up here.
+-  */
+- #include <linux/module.h>
+-+#include <linux/of.h>
+- #include <linux/pm.h>
+- #include <linux/rpmsg.h>
+- 
+-@@ -88,7 +89,31 @@ static struct rpmsg_driver pwr_lmts_driver = {
+- 	.probe = pwr_lmts_probe,
+- 	.callback = pwr_lmts_callback,
+- };
+--module_rpmsg_driver(pwr_lmts_driver);
+-+static int __init pwr_lmts_init(void)
+-+{
+-+	/*
+-+	 * Samsung's Galaxy Book4 Edge ADSP firmware (qcadsp8380.mbn) crashes
+-+	 * fatally (EX:kernel:0x1:ipcc_irq121:0xf7) ~73 ms after receiving
+-+	 * PWR_LMTS_MODERN_STANDBY_STATE = 0 on resume, resetting the SoC.
+-+	 * Skip registering the rpmsg driver rather than failing probe() with
+-+	 * -ENODEV, which tears down the GLINK endpoint and triggers an
+-+	 * infinite ADSP re-advertisement / udev probe loop.
+-+	 */
+-+	if (of_machine_is_compatible("samsung,galaxy-book4-edge"))
+-+		return 0;
+-+
+-+	return register_rpmsg_driver(&pwr_lmts_driver);
+-+}
+-+module_init(pwr_lmts_init);
+-+
+-+static void __exit pwr_lmts_exit(void)
+-+{
+-+	if (of_machine_is_compatible("samsung,galaxy-book4-edge"))
+-+		return;
+-+
+-+	unregister_rpmsg_driver(&pwr_lmts_driver);
+-+}
+-+module_exit(pwr_lmts_exit);
+- 
+- MODULE_DESCRIPTION("Qualcomm ADSP power-limits Modern Standby notification");
+- MODULE_LICENSE("GPL");
+diff --git a/pkgbuilds/linux-omarchy-aarch64/3140-scsi-ufs-core-Add-no-timestamp-quirk-for-KIOXIA-THGJFJT2T85BAT0A.patch b/pkgbuilds/linux-omarchy-aarch64/3140-scsi-ufs-core-Add-no-timestamp-quirk-for-KIOXIA-THGJFJT2T85BAT0A.patch
+deleted file mode 100644
+index a9b25077..00000000
+--- a/pkgbuilds/linux-omarchy-aarch64/3140-scsi-ufs-core-Add-no-timestamp-quirk-for-KIOXIA-THGJFJT2T85BAT0A.patch
++++ /dev/null
+@@ -1,26 +0,0 @@
+-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+-From: David Heinemeier Hansson <david@hey.com>
+-Date: Mon, 28 Dec 2026 16:57:00 -0800
+-Subject: [PATCH] scsi: ufs: core: Add no-timestamp quirk for KIOXIA
+- THGJFJT2T85BAT0A
+-
+-The KIOXIA THGJFJT2T85BAT0A UFS 4.0 drive in the Samsung Galaxy Book4
+-Edge 14 (NP940XMA-KB1US) rejects QUERY_ATTR_IDN_TIMESTAMP (IDN 48) with
+-QUERY_RESULT_INVALID_IDN (0xfd / -EINVAL), spamming dmesg every few
+-seconds on runtime resume. Add it alongside its sibling KIOXIA THGJFJT*
+-models with UFS_DEVICE_QUIRK_NO_TIMESTAMP_SUPPORT.
+----
+-diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+-index ca83290..ba2955c 100644
+---- a/drivers/ufs/core/ufshcd.c
+-+++ b/drivers/ufs/core/ufshcd.c
+-@@ -321,6 +321,9 @@ static const struct ufs_dev_quirk ufs_fixups[] = {
+- 	{ .wmanufacturerid = UFS_VENDOR_TOSHIBA,
+- 	  .model = "THGJFJT1E45BATP",
+- 	  .quirk = UFS_DEVICE_QUIRK_NO_TIMESTAMP_SUPPORT },
+-+	{ .wmanufacturerid = UFS_VENDOR_TOSHIBA,
+-+	  .model = "THGJFJT2T85BAT0A",
+-+	  .quirk = UFS_DEVICE_QUIRK_NO_TIMESTAMP_SUPPORT },
+- 	{}
+- };
+- 
+diff --git a/pkgbuilds/linux-omarchy-aarch64/3141-scsi-ufs-qcom-Hold-UFS-clocks-and-interconnect-across-suspend-on-Galaxy-Book4-Edge-14.patch b/pkgbuilds/linux-omarchy-aarch64/3141-scsi-ufs-qcom-Hold-UFS-clocks-and-interconnect-across-suspend-on-Galaxy-Book4-Edge-14.patch
+deleted file mode 100644
+index 1202a9d2..00000000
+--- a/pkgbuilds/linux-omarchy-aarch64/3141-scsi-ufs-qcom-Hold-UFS-clocks-and-interconnect-across-suspend-on-Galaxy-Book4-Edge-14.patch
++++ /dev/null
+@@ -1,230 +0,0 @@
+-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+-From: David Heinemeier Hansson <david@hey.com>
+-Date: Mon, 28 Dec 2026 18:20:00 -0800
+-Subject: [PATCH] scsi: ufs: qcom: Hold UFS clocks and active-only interconnect
+- across suspend on Galaxy Book4 Edge 14
+-
+-Once sync_state() drops boot interconnect floors on the Samsung Galaxy
+-Book4 Edge 14 (NP940XMA), dropping the UFS controller's interconnect
+-votes and non-lane clocks across system suspend causes qcom-qmp-ufs-phy
+-(1d80000.phy) initialization to time out (-110), failing the UFS WLUN
+-suspend/resume with -16 and remounting the root filesystem read-only.
+-
+-On machines compatible with "samsung,galaxy-book4-edge-14", acquire the
+-five non-lane UFS clocks (core_clk, bus_aggr_clk, iface_clk,
+-core_clk_unipro, ref_clk) and dedicated active-only
+-(QCOM_ICC_TAG_ACTIVE_ONLY) ufs-ddr and cpu-ufs interconnect paths, and
+-hold them only across PM_SUSPEND_PREPARE..PM_POST_SUSPEND (leaving awake
+-UFS clock gating and DDR/LLCC scaling untouched). Active-only tags keep
+-sleep-set interconnect TCS votes at zero so CXSD and DDR collapse cleanly
+-(AOSD is already disabled on this board via qcom_aoss.prevent_aoss_sleep=1,
+-so holding ref_clk/RPMH_LN_BB_CLK3 across suspend does not regress CXSD/DDR
+-residency). Per-resource held flags ensure failed releases stay tracked for
+-retry on the next cycle or driver unbind.
+-
+-Signed-off-by: David Heinemeier Hansson <david@hey.com>
+----
+-diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+-index 08f83d7..be5a308 100644
+---- a/drivers/ufs/host/ufs-qcom.c
+-+++ b/drivers/ufs/host/ufs-qcom.c
+-@@ -9,13 +9,16 @@
+- #include <linux/delay.h>
+- #include <linux/devfreq.h>
+- #include <linux/gpio/consumer.h>
+-+#include <dt-bindings/interconnect/qcom,icc.h>
+- #include <linux/interconnect.h>
+-+#include <linux/limits.h>
+- #include <linux/module.h>
+- #include <linux/of.h>
+- #include <linux/phy/phy.h>
+- #include <linux/platform_device.h>
+- #include <linux/pm_domain.h>
+- #include <linux/reset-controller.h>
+-+#include <linux/suspend.h>
+- #include <linux/time.h>
+- #include <linux/unaligned.h>
+- #include <linux/units.h>
+-@@ -1531,6 +1534,143 @@ static const struct reset_control_ops ufs_qcom_reset_ops = {
+- 	.deassert = ufs_qcom_reset_deassert,
+- };
+- 
+-+static const char * const ufs_qcom_gb4_hold_clks[] = {
+-+	"core_clk",
+-+	"bus_aggr_clk",
+-+	"iface_clk",
+-+	"core_clk_unipro",
+-+	"ref_clk",
+-+};
+-+
+-+static void ufs_qcom_suspend_hold_drop(struct ufs_qcom_host *host)
+-+{
+-+	struct device *dev = host->hba->dev;
+-+	int err;
+-+
+-+	if (host->suspend_cpu_held) {
+-+		err = icc_set_bw(host->suspend_icc_cpu, 0, 0);
+-+		if (err)
+-+			dev_warn(dev, "failed to release UFS CPU suspend floor: %d\n", err);
+-+		else
+-+			host->suspend_cpu_held = false;
+-+	}
+-+
+-+	if (host->suspend_ddr_held) {
+-+		err = icc_set_bw(host->suspend_icc_ddr, 0, 0);
+-+		if (err)
+-+			dev_warn(dev, "failed to release UFS DDR suspend floor: %d\n", err);
+-+		else
+-+			host->suspend_ddr_held = false;
+-+	}
+-+
+-+	if (host->suspend_clks_held) {
+-+		clk_bulk_disable_unprepare(host->num_suspend_clks, host->suspend_clks);
+-+		host->suspend_clks_held = false;
+-+	}
+-+}
+-+
+-+static void ufs_qcom_suspend_hold_release(void *data)
+-+{
+-+	struct ufs_qcom_host *host = data;
+-+
+-+	unregister_pm_notifier(&host->pm_nb);
+-+	ufs_qcom_suspend_hold_drop(host);
+-+}
+-+
+-+static int ufs_qcom_pm_notify(struct notifier_block *nb,
+-+			      unsigned long action, void *data)
+-+{
+-+	struct ufs_qcom_host *host = container_of(nb, struct ufs_qcom_host, pm_nb);
+-+	struct device *dev = host->hba->dev;
+-+	int err;
+-+
+-+	switch (action) {
+-+	case PM_SUSPEND_PREPARE:
+-+	case PM_HIBERNATION_PREPARE:
+-+	case PM_RESTORE_PREPARE:
+-+		if (!host->suspend_clks_held) {
+-+			err = clk_bulk_prepare_enable(host->num_suspend_clks,
+-+						      host->suspend_clks);
+-+			if (err) {
+-+				dev_err(dev, "failed to enable UFS suspend hold clocks: %d\n", err);
+-+				return notifier_from_errno(err);
+-+			}
+-+			host->suspend_clks_held = true;
+-+		}
+-+
+-+		if (!host->suspend_ddr_held) {
+-+			err = icc_set_bw(host->suspend_icc_ddr, 1, INT_MAX);
+-+			if (err) {
+-+				dev_err(dev, "failed to raise UFS DDR suspend floor: %d\n", err);
+-+				ufs_qcom_suspend_hold_drop(host);
+-+				return notifier_from_errno(err);
+-+			}
+-+			host->suspend_ddr_held = true;
+-+		}
+-+
+-+		if (!host->suspend_cpu_held) {
+-+			err = icc_set_bw(host->suspend_icc_cpu, 1, INT_MAX);
+-+			if (err) {
+-+				dev_err(dev, "failed to raise UFS CPU suspend floor: %d\n", err);
+-+				ufs_qcom_suspend_hold_drop(host);
+-+				return notifier_from_errno(err);
+-+			}
+-+			host->suspend_cpu_held = true;
+-+		}
+-+		break;
+-+
+-+	case PM_POST_SUSPEND:
+-+	case PM_POST_HIBERNATION:
+-+	case PM_POST_RESTORE:
+-+		ufs_qcom_suspend_hold_drop(host);
+-+		break;
+-+	}
+-+
+-+	return NOTIFY_DONE;
+-+}
+-+
+-+static int ufs_qcom_gb4_suspend_hold_init(struct ufs_qcom_host *host)
+-+{
+-+	struct device *dev = host->hba->dev;
+-+	int i, err;
+-+
+-+	if (!of_machine_is_compatible("samsung,galaxy-book4-edge-14"))
+-+		return 0;
+-+
+-+	host->num_suspend_clks = ARRAY_SIZE(ufs_qcom_gb4_hold_clks);
+-+	host->suspend_clks = devm_kcalloc(dev, host->num_suspend_clks,
+-+					  sizeof(*host->suspend_clks), GFP_KERNEL);
+-+	if (!host->suspend_clks)
+-+		return -ENOMEM;
+-+
+-+	for (i = 0; i < host->num_suspend_clks; i++)
+-+		host->suspend_clks[i].id = ufs_qcom_gb4_hold_clks[i];
+-+
+-+	err = devm_clk_bulk_get(dev, host->num_suspend_clks, host->suspend_clks);
+-+	if (err)
+-+		return dev_err_probe(dev, err, "failed to get UFS suspend hold clocks\n");
+-+
+-+	host->suspend_icc_ddr = devm_of_icc_get(dev, "ufs-ddr");
+-+	if (IS_ERR(host->suspend_icc_ddr))
+-+		return dev_err_probe(dev, PTR_ERR(host->suspend_icc_ddr),
+-+				     "failed to acquire UFS DDR suspend hold path\n");
+-+
+-+	host->suspend_icc_cpu = devm_of_icc_get(dev, "cpu-ufs");
+-+	if (IS_ERR(host->suspend_icc_cpu))
+-+		return dev_err_probe(dev, PTR_ERR(host->suspend_icc_cpu),
+-+				     "failed to acquire UFS CPU suspend hold path\n");
+-+
+-+	icc_set_tag(host->suspend_icc_ddr, QCOM_ICC_TAG_ACTIVE_ONLY);
+-+	icc_set_tag(host->suspend_icc_cpu, QCOM_ICC_TAG_ACTIVE_ONLY);
+-+
+-+	host->pm_nb.notifier_call = ufs_qcom_pm_notify;
+-+	err = register_pm_notifier(&host->pm_nb);
+-+	if (err)
+-+		return err;
+-+
+-+	return devm_add_action_or_reset(dev, ufs_qcom_suspend_hold_release, host);
+-+}
+-+
+- static int ufs_qcom_icc_init(struct ufs_qcom_host *host)
+- {
+- 	struct device *dev = host->hba->dev;
+-@@ -1637,6 +1777,10 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+- 	if (err)
+- 		goto out_variant_clear;
+- 
+-+	err = ufs_qcom_gb4_suspend_hold_init(host);
+-+	if (err)
+-+		goto out_variant_clear;
+-+
+- 	ufs_qcom_set_caps(hba);
+- 	ufs_qcom_advertise_quirks(hba);
+- 	ufs_qcom_set_host_params(hba);
+-diff --git a/drivers/ufs/host/ufs-qcom.h b/drivers/ufs/host/ufs-qcom.h
+-index a5ad5ce..38a2481 100644
+---- a/drivers/ufs/host/ufs-qcom.h
+-+++ b/drivers/ufs/host/ufs-qcom.h
+-@@ -5,6 +5,7 @@
+- #ifndef UFS_QCOM_H_
+- #define UFS_QCOM_H_
+- 
+-+#include <linux/notifier.h>
+- #include <linux/reset-controller.h>
+- #include <linux/reset.h>
+- #include <soc/qcom/ice.h>
+-@@ -337,6 +338,15 @@ struct ufs_qcom_host {
+- 	struct icc_path *icc_ddr;
+- 	struct icc_path *icc_cpu;
+- 
+-+	struct clk_bulk_data *suspend_clks;
+-+	int num_suspend_clks;
+-+	struct icc_path *suspend_icc_ddr;
+-+	struct icc_path *suspend_icc_cpu;
+-+	struct notifier_block pm_nb;
+-+	bool suspend_clks_held;
+-+	bool suspend_ddr_held;
+-+	bool suspend_cpu_held;
+-+
+- #ifdef CONFIG_SCSI_UFS_CRYPTO
+- 	struct qcom_ice *ice;
+- #endif
+diff --git a/pkgbuilds/linux-omarchy-aarch64/3142-ASoC-codecs-wcd938x-disable-vdd-mic-bias-during-system-suspend.patch b/pkgbuilds/linux-omarchy-aarch64/3142-ASoC-codecs-wcd938x-disable-vdd-mic-bias-during-system-suspend.patch
+deleted file mode 100644
+index 18b8c953..00000000
+--- a/pkgbuilds/linux-omarchy-aarch64/3142-ASoC-codecs-wcd938x-disable-vdd-mic-bias-during-system-suspend.patch
++++ /dev/null
+@@ -1,128 +0,0 @@
+-From 8c0793e1d267e53f31f7a2dc3b4c7a49df3f78e6 Mon Sep 17 00:00:00 2001
+-From: Nicola Nicodemo <nicola084@gmail.com>
+-Date: Sun, 27 Dec 2026 17:36:55 +0100
+-Subject: [PATCH] ASoC: codecs: wcd938x: disable vdd-mic-bias during system
+- suspend on Galaxy Book4 Edge 14
+-
+-Split vdd-mic-bias out of wcd938x_supplies[] (managed with a devm cleanup action and vdd_mic_bias_enabled flag) and add system-sleep-only pm_ops that disable it in suspend and re-enable it in resume on machines compatible with "samsung,galaxy-book4-edge-14". Runtime PM and all other WCD938x boards stay untouched.
+-
+-On Book4 Edge 14", vdd-rxtx/io/buck sit on always-on vreg_l15b_1p8 while vdd-mic-bias alone pins PM8550 vreg_bob1 (3.032 V HPM) on throughout s2idle.
+----
+-diff --git a/sound/soc/codecs/wcd938x.c b/sound/soc/codecs/wcd938x.c
+-index 9a9ea37..38d104d 100644
+---- a/sound/soc/codecs/wcd938x.c
+-+++ b/sound/soc/codecs/wcd938x.c
+-@@ -9,6 +9,7 @@
+- #include <linux/delay.h>
+- #include <linux/gpio/consumer.h>
+- #include <linux/kernel.h>
+-+#include <linux/pm.h>
+- #include <linux/pm_runtime.h>
+- #include <linux/component.h>
+- #include <sound/tlv.h>
+-@@ -179,10 +180,12 @@ struct wcd938x_priv {
+- 	bool comp2_enable;
+- 	bool ldoh;
+- 	bool mux_setup_done;
+-+	struct regulator *vdd_mic_bias;
+-+	bool vdd_mic_bias_enabled;
+- };
+- 
+- static const char * const wcd938x_supplies[] = {
+--	"vdd-rxtx", "vdd-io", "vdd-buck", "vdd-mic-bias",
+-+	"vdd-rxtx", "vdd-io", "vdd-buck",
+- };
+- 
+- static const SNDRV_CTL_TLVD_DECLARE_DB_MINMAX(ear_pa_gain, 600, -1800);
+-@@ -3194,6 +3197,16 @@ static bool wcd938x_swap_gnd_mic(struct snd_soc_component *component)
+- }
+- 
+- 
+-+static void wcd938x_disable_mic_bias(void *data)
+-+{
+-+	struct wcd938x_priv *wcd938x = data;
+-+
+-+	if (wcd938x->vdd_mic_bias_enabled) {
+-+		regulator_disable(wcd938x->vdd_mic_bias);
+-+		wcd938x->vdd_mic_bias_enabled = false;
+-+	}
+-+}
+-+
+- static int wcd938x_populate_dt_data(struct wcd938x_priv *wcd938x, struct device *dev)
+- {
+- 	struct wcd_mbhc_config *cfg = &wcd938x->mbhc_cfg;
+-@@ -3231,6 +3244,21 @@ static int wcd938x_populate_dt_data(struct wcd938x_priv *wcd938x, struct device
+- 	if (ret)
+- 		return dev_err_probe(dev, ret, "Failed to get and enable supplies\n");
+- 
+-+	wcd938x->vdd_mic_bias = devm_regulator_get(dev, "vdd-mic-bias");
+-+	if (IS_ERR(wcd938x->vdd_mic_bias))
+-+		return dev_err_probe(dev, PTR_ERR(wcd938x->vdd_mic_bias),
+-+				     "Failed to get vdd-mic-bias supply\n");
+-+
+-+	ret = regulator_enable(wcd938x->vdd_mic_bias);
+-+	if (ret)
+-+		return dev_err_probe(dev, ret,
+-+				     "Failed to enable vdd-mic-bias supply\n");
+-+	wcd938x->vdd_mic_bias_enabled = true;
+-+
+-+	ret = devm_add_action_or_reset(dev, wcd938x_disable_mic_bias, wcd938x);
+-+	if (ret)
+-+		return ret;
+-+
+- 	ret = wcd_dt_parse_micbias_info(&wcd938x->common);
+- 	if (ret)
+- 		return dev_err_probe(dev, ret, "Failed to get and enable supplies\n");
+-@@ -3525,6 +3553,44 @@ static void wcd938x_remove(struct platform_device *pdev)
+- 		mux_control_deselect(wcd938x->us_euro_mux);
+- }
+- 
+-+static int wcd938x_suspend(struct device *dev)
+-+{
+-+	struct wcd938x_priv *wcd938x = dev_get_drvdata(dev);
+-+	int ret;
+-+
+-+	if (!of_machine_is_compatible("samsung,galaxy-book4-edge-14"))
+-+		return 0;
+-+
+-+	if (wcd938x->vdd_mic_bias_enabled) {
+-+		ret = regulator_disable(wcd938x->vdd_mic_bias);
+-+		if (ret)
+-+			return ret;
+-+		wcd938x->vdd_mic_bias_enabled = false;
+-+	}
+-+
+-+	return 0;
+-+}
+-+
+-+static int wcd938x_resume(struct device *dev)
+-+{
+-+	struct wcd938x_priv *wcd938x = dev_get_drvdata(dev);
+-+	int ret;
+-+
+-+	if (!of_machine_is_compatible("samsung,galaxy-book4-edge-14"))
+-+		return 0;
+-+
+-+	if (!wcd938x->vdd_mic_bias_enabled) {
+-+		ret = regulator_enable(wcd938x->vdd_mic_bias);
+-+		if (ret)
+-+			return ret;
+-+		wcd938x->vdd_mic_bias_enabled = true;
+-+	}
+-+
+-+	return 0;
+-+}
+-+
+-+static DEFINE_SIMPLE_DEV_PM_OPS(wcd938x_pm_ops, wcd938x_suspend, wcd938x_resume);
+-+
+- #if defined(CONFIG_OF)
+- static const struct of_device_id wcd938x_dt_match[] = {
+- 	{ .compatible = "qcom,wcd9380-codec" },
+-@@ -3540,6 +3606,7 @@ static struct platform_driver wcd938x_codec_driver = {
+- 	.driver = {
+- 		.name = "wcd938x_codec",
+- 		.of_match_table = of_match_ptr(wcd938x_dt_match),
+-+		.pm = pm_sleep_ptr(&wcd938x_pm_ops),
+- 		.suppress_bind_attrs = true,
+- 	},
+- };
+diff --git a/pkgbuilds/linux-omarchy-aarch64/3143-interconnect-qcom-Propagate-BCM-vote-commit-errors.patch b/pkgbuilds/linux-omarchy-aarch64/3143-interconnect-qcom-Propagate-BCM-vote-commit-errors.patch
+deleted file mode 100644
+index 73bcf9c9..00000000
+--- a/pkgbuilds/linux-omarchy-aarch64/3143-interconnect-qcom-Propagate-BCM-vote-commit-errors.patch
++++ /dev/null
+@@ -1,28 +0,0 @@
+-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+-From: David Heinemeier Hansson <david@hey.com>
+-Date: Mon, 28 Dec 2026 18:28:00 -0800
+-Subject: [PATCH] interconnect: qcom: Propagate BCM vote commit errors
+-
+-qcom_icc_set() currently ignores the return value of
+-qcom_icc_bcm_voter_commit() and unconditionally returns 0, hiding RPMh
+-batch write failures from icc_set_bw() callers (such as PM suspend
+-notifiers that must abort suspend or keep bandwidth floors tracked on
+-error). Propagate the commit status directly.
+-
+-Signed-off-by: David Heinemeier Hansson <david@hey.com>
+----
+-diff --git a/drivers/interconnect/qcom/icc-rpmh.c b/drivers/interconnect/qcom/icc-rpmh.c
+-index 3b445ac..b1346cd 100644
+---- a/drivers/interconnect/qcom/icc-rpmh.c
+-+++ b/drivers/interconnect/qcom/icc-rpmh.c
+-@@ -130,9 +130,7 @@ int qcom_icc_set(struct icc_node *src, struct icc_node *dst)
+- 
+- 	qp = to_qcom_provider(node->provider);
+- 
+--	qcom_icc_bcm_voter_commit(qp->voter);
+--
+--	return 0;
+-+	return qcom_icc_bcm_voter_commit(qp->voter);
+- }
+- EXPORT_SYMBOL_GPL(qcom_icc_set);
+- 
+diff --git a/pkgbuilds/linux-omarchy-aarch64/PKGBUILD b/pkgbuilds/linux-omarchy-aarch64/PKGBUILD
+index 7e4d3088..2e9f6f0f 100644
+--- a/pkgbuilds/linux-omarchy-aarch64/PKGBUILD
++++ b/pkgbuilds/linux-omarchy-aarch64/PKGBUILD
+@@ -9,7 +9,7 @@
+ pkgbase=linux-omarchy-aarch64
+ _kernel=linux-omarchy
+ pkgver=7.3.8
+-pkgrel=41
++pkgrel=37
+ pkgdesc='Omarchy Linux for aarch64 (BORE CPU scheduler, ADIOS I/O scheduler)'
+ url='https://omarchy.org'
+ arch=(
+@@ -840,12 +840,6 @@ source=(
+   3135-ASoC-qcom-q6apm-dai-Stop-the-stream-on-suspend.patch
+   3136-ASoC-qcom-q6apm-Add-a-helper-to-stop-all-graphs.patch
+   3137-ASoC-qcom-x1e80100-Suspend-the-streams-over-system-sleep.patch
+-  3138-platform-arm64-samsung-galaxybook-ec-Refresh-battery-on-read.patch
+-  3139-soc-qcom-adsp-pwr-lmts-Skip-on-Samsung-Galaxy-Book4-Edge.patch
+-  3140-scsi-ufs-core-Add-no-timestamp-quirk-for-KIOXIA-THGJFJT2T85BAT0A.patch
+-  3141-scsi-ufs-qcom-Hold-UFS-clocks-and-interconnect-across-suspend-on-Galaxy-Book4-Edge-14.patch
+-  3142-ASoC-codecs-wcd938x-disable-vdd-mic-bias-during-system-suspend.patch
+-  3143-interconnect-qcom-Propagate-BCM-vote-commit-errors.patch
+   3144-drm-sysfb-simpledrm-Add-support-for-interconnect-paths.patch
+   3145-drm-sysfb-simpledrm-Request-only-the-bandwidth-the-picture-needs.patch
+   3146-drm-sysfb-simpledrm-Drop-the-bandwidth-request-during-suspend.patch
+@@ -1699,17 +1693,11 @@ sha256sums=('92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec'
+             '196373d97133a983670901de46a3ab80839e1f2adbf027525c3b0a098760f7d8'
+             '4e7039ac633b94ff8316666cbea82c52965282692810700f4325fc97323ca75c'
+             'd963a148113e68bd3a65bf670868fb210ccf7862e5e936dbcca2fb29bbe29fba'
+-            '19f8a2155fcd3b9da891fc3f9e1f4a2af67b5f864ac454899f4865d08356dc75'
+-            'c8e2db8eff823d8ab8f47978f847c34053e6607a3e9194c9fd86abb0b434e5b4'
+-            '065be99403f85c58ca189df34882c66e4692571a34bb35b9dc105a451212ee9c'
+-            'f1ec099e20cfa4373d3ed67ccc410088898575e6a50a251cce03c93d84377452'
+-            '3c464dd6bcf593e0655e72cc2f00641052ab9238c5e7d9da1ee85fc9ade02c98'
+-            '7fc133c72301a3895d4cfcd9c8dff3dce93b50e1a52e6f02077bb8b59c05e9de'
+             '4ddebe8f8b034720b92dec23cd0745a78be491e2bbbedbe8ac265295ca9a7ccf'
+             '79c0300a66705a3d73a246f946ee17ddae61623942620478ba0e207bae680b93'
+             '4db9bc26190049a1d5eee96b44ec8b9fb45201d793e3381223d9cc2985c4e0f7')
+ sha256sums_aarch64=(
+-  '822fe9302f3bee6b49fbe9ce24ef87ae548e7628caab8741ef4558ee2cd19f7d'
++  '0f2a1087e163df2f3d9023953907f30701d3ca6aeab21404ca88aa6750cf0c82'
+   '1e4f134c97c4d3ac86d6535d240078db844fe611a069b69e4386e1a359b6b6e6'
+ )
+ b2sums=('5873e9fbacb6f5e5e8fbea280bd0372bc3b4dfd532716ec64910fda23191e7890e9b63e7da2eb9349211e3bf8f7e33a55f5385c6febd389a78b49498e00971ad'
+@@ -2555,17 +2543,11 @@ b2sums=('5873e9fbacb6f5e5e8fbea280bd0372bc3b4dfd532716ec64910fda23191e7890e9b63e
+         '05de94f5a7c5ccc2b10f3b8b9f5a22ad279836139a61bca1104387ad3942f97e5418cb343e02043a51f16364b6334e8ef64e806863beef2809ae6cf276bf4660'
+         '0b5f33cd05cdf3635a2ef062affc99fe3986b0431f4d134f672c7654c9dd1d2caa52d139a4ab602cb1b152cf888ad689169d0294580cc82849b40e9a876a231f'
+         '5f4c30fb5c5688cde82a70e6c1cc4f9af40b7f926dd0a682f9622210a694d03991f87869d0586fd011c6bb6c8ad31bc822dd2dbb0b9cd9f3810b3cb7a9d4c626'
+-        '246397fb8636745cd589b7173b79d7bfc7463efb296e07fab937e32da29a89f7c5cfcb0ac5b1fb5eb3d0d8c6ff1ddf284edfda8a78dae0979e779fa3699c53a7'
+-        'e54dd234a7e23af51575dfc39159f7386fbe05b2ef8901bb9de5b15160844620bd58b5532251644cd171118ce7dde362a4027a97d18ed5d6b17f212d16f6b644'
+-        'eab613c804fe75b7702067cbc7537a5813441022484f37ebe991edf4ecc9ccc05af14232347f468157b81d62d1f01d46346a571b384303c5d1c1ac513bee1abd'
+-        '0b4097ad157f9d953db31c0afa0e93e861e753fc7264bcfb48ba486264f853d86a635f0961a90f7dc5a7ad9325c84e9df707f2dcbfb639e508123048afc9bc6b'
+-        'd90bf502b162899490b5faeb48849bb55b28efc6d29d0571279c5acf1902e85f4db91dde17afe63fe1c6ef40439146a1c55c30b5828300fdb31e42458b7c7011'
+-        '9169ae2bc72186da6a4713044a6cc2987b686ede8fa13260d6ffcd7de87e6bfa0ea6bc47eca8f64b627ca8db212c4b57d92cbaa4016097164aac0d523e37df44'
+         '3905b5c6856ffbe59628417d4ca8dc788e205b5ef5c4ca945faef2c69ae29e96d9df08f06606392f83a4289075dc0b19f3438898b8a8787c9ff71a40785751d8'
+         'd922a5316fb1f963833e2827c41a18fe4eb6ec708ca1820ff4d981ca34840c6044a591a29fd2e86dd15e4e1873e4d950211ee2b800aa763f8abb448633569f95'
+         '897cfe2acdc8b2fe387816d9ee3dabad08a4fd54eb017553f6782957efdffe2de32443884a1bd37a9a70b1c1e0ddf4c7069047f4bb534d238240e34071a7d751')
+ b2sums_aarch64=(
+-  '053fc88e19685098d1d3194e6358b1f4f5df720b4eeab35d174485d6d7bf0dee462770ed32a6e9b74c1d16e46308484faf824d37abaf7e9a1744c10dcfa61396'
++  'cafb5f78a85f626ab0b3dad352cfed1994d74bfb9e94637778e8757d12a811cc4ec2e4280bf8ba49bb9c6b27dba5696c5f1e8f25ece4be33b19f8870c0d22b3d'
+   'd656ccfd11470d87dc1a828a6159953d078ec950583cf8b932a0dce521f3834f0a55d2efbfc04b127ddf8dc02474fc95501b5ca314b2ed404a994ba96d317041'
+ )
+ 
+diff --git a/pkgbuilds/linux-omarchy-aarch64/README.md b/pkgbuilds/linux-omarchy-aarch64/README.md
+index 37ecabdf..b83f8225 100644
+--- a/pkgbuilds/linux-omarchy-aarch64/README.md
++++ b/pkgbuilds/linux-omarchy-aarch64/README.md
+@@ -1012,17 +1012,3 @@ and sound came back each time. Sound also came back on a Samsung Galaxy Book4
+ Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
+ WSA8845).
+ Not sent upstream yet.
+-
+-`3138` refreshes the cached battery and AC readings in `samsung-galaxybook-ec` with a 2-second TTL on dynamic `power_supply` property reads, invalidates the cache after updating the EC input budget, and forces a refresh on system resume. On the Samsung Galaxy Book4 Edge 14 (`NP940XMA-KB1US`), the EC does not raise periodic interrupts while charging or discharging, leaving `capacity`, `charge_now`, `voltage_now`, and `current_now` stuck at their boot values even while charging at 65 W USB-PD.
+-
+-`3139` skips registering the `qcom_adsp_pwr_lmts` rpmsg driver in `module_init` (returning 0 so `modprobe` succeeds without opening/closing the GLINK endpoint in an infinite ADSP re-advertisement loop) on machines compatible with `"samsung,galaxy-book4-edge"`. Samsung's signed `qcadsp8380.mbn` crashes fatally (`EX:kernel:0x1:ipcc_irq121:0xf7`) ~73 ms after receiving `PWR_LMTS_MODERN_STANDBY_STATE = 0` during `dpm_resume()`, resetting the SoC.
+-
+-`3140` adds `UFS_DEVICE_QUIRK_NO_TIMESTAMP_SUPPORT` for the KIOXIA `THGJFJT2T85BAT0A` UFS 4.0 drive in the Samsung Galaxy Book4 Edge 14 (`NP940XMA-KB1US`), stopping the `QUERY_RESULT_INVALID_IDN` (`0xfd` / `-22`) log spam on every runtime resume.
+-
+-`3141` holds the five non-lane UFS clocks (`core_clk`, `bus_aggr_clk`, `iface_clk`, `core_clk_unipro`, `ref_clk`) and dedicated `QCOM_ICC_TAG_ACTIVE_ONLY` `ufs-ddr`/`cpu-ufs` interconnect paths across `PM_SUSPEND_PREPARE..PM_POST_SUSPEND` on machines compatible with `"samsung,galaxy-book4-edge-14"`. Once `sync_state()` drops boot interconnect floors on the Samsung Galaxy Book4 Edge 14 (`NP940XMA`), gating those clocks and dropping the UFS interconnect floor across suspend causes `qcom-qmp-ufs-phy` (`1d80000.phy`) initialization to time out (`-110`), aborting UFS WLUN suspend/resume with `-16` and remounting `/` read-only; active-only tags keep sleep-set TCS votes at zero so CXSD and DDR collapse cleanly.
+-
+-`3142` splits `vdd-mic-bias` out of `wcd938x_supplies[]` in `sound/soc/codecs/wcd938x.c` and disables it during system suspend on `"samsung,galaxy-book4-edge-14"` (re-enabling on resume, leaving runtime PM and all other WCD938x boards untouched; from Nicola Nicodemo's `book4/7.3` commit `8c0793e1d2`) so PM8550 `vreg_bob1` can power off in `s2idle`.
+-
+-`3143` propagates the return value of `qcom_icc_bcm_voter_commit()` from `qcom_icc_set()` in `drivers/interconnect/qcom/icc-rpmh.c` instead of unconditionally returning `0`, so `icc_set_bw()` callers (including `3141`'s suspend notifier) observe RPMh vote commit failures and abort or retry cleanly.
+-
+-`3144` to `3146` let `simpledrm` keep the firmware's screen alive on Qualcomm devices whose panel has no driver yet. `3144` is Luca Weiss's [patch from 2025](https://lore.kernel.org/all/20250623-simple-drm-fb-icc-v2-3-f69b86cd3d7d@fairphone.com/), which isn't merged upstream: it holds the `interconnects` paths of a `simple-framebuffer` node. `3145` requests what the picture needs in place of the maximum, and `3146` drops the request during suspend. Without such a node in the device tree they change nothing. For the Lenovo 10w (82ST).
+diff --git a/pkgbuilds/linux-omarchy-aarch64/config.aarch64 b/pkgbuilds/linux-omarchy-aarch64/config.aarch64
+index 0a0b52ee..986248ff 100644
+--- a/pkgbuilds/linux-omarchy-aarch64/config.aarch64
++++ b/pkgbuilds/linux-omarchy-aarch64/config.aarch64
+@@ -15617,7 +15617,7 @@ CONFIG_DEBUG_INFO_COMPRESSED_NONE=y
+ CONFIG_DEBUG_INFO_BTF=y
+ CONFIG_PAHOLE_HAS_LANG_EXCLUDE=y
+ CONFIG_DEBUG_INFO_BTF_MODULES=y
+-# CONFIG_MODULE_ALLOW_BTF_MISMATCH is not set
++CONFIG_MODULE_ALLOW_BTF_MISMATCH=y
+ CONFIG_GDB_SCRIPTS=y
+ CONFIG_FRAME_WARN=1024
+ # CONFIG_STRIP_ASM_SYMS is not set
